@@ -1,4 +1,4 @@
-import { addDoc, collection, getDocs, onSnapshot, query, serverTimestamp, updateDoc, where } from "https://www.gstatic.com/firebasejs/13.2.0/firebase-firestore.js";
+import { addDoc, collection, doc, getDocs, onSnapshot, query, serverTimestamp, updateDoc, where } from "https://www.gstatic.com/firebasejs/13.2.0/firebase-firestore.js";
 import { db } from "./firebase.js";
 import { getCompanyName, requirePartner } from "./partner-common.js";
 import { mountSidebar } from "./sidebar.js";
@@ -18,7 +18,6 @@ if (access) {
   const previewType = document.querySelector("#preview-document-type");
   const previewPlate = document.querySelector("#preview-plate");
   const previewClose = document.querySelector("#preview-close");
-  const vehicleStatusFields = ["statut_assurance", "statutAssurance", "assuranceStatut"];
   const documentsQuery = query(
     collection(db, "demandes_validation"),
     where("partenaire_nom", "==", companyName),
@@ -40,11 +39,38 @@ if (access) {
   }
 
   function getDocumentType(documentData) {
-    return documentData.typeDocument || documentData.type || "Document";
+    return documentData.type_document || documentData.typeDocument || documentData.type || "Document";
   }
 
   function getPlate(documentData) {
     return documentData.plaque || documentData.immatriculation || "";
+  }
+
+  function getVehicleUpdate(documentType) {
+    const normalizedType = String(documentType)
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+
+    if (normalizedType.includes("assurance")) {
+      const expirationDate = new Date();
+      expirationDate.setFullYear(expirationDate.getFullYear() + 1);
+      return {
+        assurance_statut: "Valide",
+        assurance_date_expiration: expirationDate,
+      };
+    }
+
+    if (normalizedType.includes("visite") || normalizedType.includes("technique")) {
+      const expirationDate = new Date();
+      expirationDate.setFullYear(expirationDate.getFullYear() + 1);
+      return {
+        visite_technique_statut: "Valide",
+        visite_technique_date_expiration: expirationDate,
+      };
+    }
+
+    return null;
   }
 
   function addCell(row, value, className) {
@@ -109,7 +135,7 @@ if (access) {
           validateButton.textContent = "Validation…";
 
           try {
-            await updateDoc(documentSnapshot.ref, { statut: "Validé" });
+            await updateDoc(doc(db, "demandes_validation", documentSnapshot.id), { statut: "Validé" });
           } catch (error) {
             showFeedback(`La validation a échoué : ${error.message}`, true);
             validateButton.disabled = false;
@@ -118,6 +144,7 @@ if (access) {
           }
 
           const warnings = [];
+          const vehicleUpdate = getVehicleUpdate(documentType);
           if (plate) {
             try {
               const vehiclesSnapshot = await getDocs(query(
@@ -125,13 +152,13 @@ if (access) {
                 where("plaque", "==", plate),
               ));
               if (vehiclesSnapshot.empty) {
-                warnings.push(`Aucun véhicule correspondant à la plaque ${plate} n’a été trouvé ; son statut d’assurance n’a pas été modifié.`);
+                warnings.push(`Aucun véhicule correspondant à la plaque ${plate} n’a été trouvé ; son statut n’a pas été modifié.`);
+              } else if (!vehicleUpdate) {
+                warnings.push(`Le type de document « ${documentType} » ne permet pas de déterminer le statut du véhicule à mettre à jour.`);
               } else {
-                await Promise.all(vehiclesSnapshot.docs.map((vehicleDocument) => {
-                  const vehicleData = vehicleDocument.data();
-                  const statusField = vehicleStatusFields.find((field) => field in vehicleData) || "statut_assurance";
-                  return updateDoc(vehicleDocument.ref, { [statusField]: "Validé" });
-                }));
+                await Promise.all(vehiclesSnapshot.docs.map((vehicleDocument) =>
+                  updateDoc(vehicleDocument.ref, vehicleUpdate),
+                ));
               }
             } catch (error) {
               warnings.push(`Le document est validé, mais le statut du véhicule n’a pas pu être synchronisé : ${error.message}`);
@@ -143,7 +170,7 @@ if (access) {
           try {
             await addDoc(collection(db, "audit"), {
               action: "validation_document",
-              message: `${partner.nom_entreprise || user.email} a validé ${documentType} de ${plate || "véhicule sans plaque"}`,
+              message: `Partenaire ${companyName} a validé ${documentType} pour la plaque ${plate || "non renseignée"}`,
               partenaireEmail: user.email,
               demandeId: documentSnapshot.id,
               plaque: plate || null,
@@ -154,10 +181,16 @@ if (access) {
             warnings.push(`Le document est validé, mais l’écriture du journal d’audit a échoué : ${error.message}`);
           }
 
-          showFeedback(
-            ["Demande validée.", ...warnings].join(" "),
-            warnings.length > 0,
-          );
+          row.remove();
+          if (warnings.length > 0) {
+            const result = `Demande validée. ${warnings.join(" ")}`;
+            showFeedback(result, true);
+            window.alert(result);
+            return;
+          }
+
+          showFeedback("Demande validée et statut du véhicule mis à jour.", false);
+          window.alert("Demande validée et statut du véhicule mis à jour.");
         });
         actionCell.append(viewButton, validateButton);
         row.append(actionCell);
